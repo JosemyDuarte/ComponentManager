@@ -34,7 +34,9 @@ func (m *Manager) Register(component Component) {
 // If a component fails to start, the manager will stop starting the remaining components and publish an error.
 func (m *Manager) Start() chan error {
 	log.Printf("Starting %d components...\n", len(m.components))
-	errCh := make(chan error, len(m.components))
+	// Room for one error per component, plus a start timeout,
+	// so that sending never blocks.
+	errCh := make(chan error, len(m.components)+1)
 
 	start := time.Now()
 
@@ -46,28 +48,32 @@ func (m *Manager) Start() chan error {
 		initReady := make(chan struct{})
 
 		// Start the component.
-		go func() {
-			errCh <- c.Start(initReady)
-		}()
+		go func(c Component) {
+			if err := c.Start(initReady); err != nil {
+				errCh <- fmt.Errorf("component %s failed: %w", c.Name(), err)
+			}
+		}(c)
 
-		// Wait for the component's initialization to complete.
+		// Wait for the component to be ready, to fail or to time out.
 		select {
 		case <-initReady:
 			log.Printf("Component %s initialization completed\n", c.Name())
+		case err := <-errCh:
+			errCh <- err // Leave the error for the caller.
+
+			return errCh
 		case <-time.After(c.StartTimeout()):
 			errCh <- StartTimeoutError{ComponentName: c.Name()}
 
 			return errCh
 		}
 
-		// Check for errors during startup.
+		// Don't start the next component if one has already failed.
 		select {
 		case err := <-errCh:
-			if err != nil {
-				errCh <- fmt.Errorf("failed to start component %s: %w", c.Name(), err)
+			errCh <- err
 
-				return errCh
-			}
+			return errCh
 		default:
 			log.Printf("Component %s started successfully\n", c.Name())
 		}
