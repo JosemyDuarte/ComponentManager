@@ -149,6 +149,59 @@ func TestComponentManager_StartErr(t *testing.T) {
 	}
 }
 
+// Test that a single component failing before it is ready doesn't block the manager forever.
+func TestComponentManager_StartErrSingleComponent(t *testing.T) {
+	m := pkg.NewManager()
+
+	m.Register(&fakeComponent{
+		name:         "grpc-server",
+		startTimeout: time.Minute, // The manager shouldn't wait for the timeout
+		startError:   assert.AnError,
+	})
+
+	err := <-startWithin(t, m, time.Second)
+
+	require.ErrorIs(t, err, assert.AnError)
+	require.ErrorContains(t, err, "grpc-server")
+}
+
+// Test that a component returning without an error, but without being ready, ends in a timeout.
+func TestComponentManager_StartReturnsWithoutBeingReady(t *testing.T) {
+	m := pkg.NewManager()
+
+	m.Register(&fakeComponentNeverReady{
+		fakeComponent: fakeComponent{name: "grpc-server", startTimeout: 10 * time.Millisecond},
+	})
+
+	err := <-startWithin(t, m, time.Second)
+
+	require.IsType(t, pkg.StartTimeoutError{}, err, "error should be a timeout error")
+}
+
+// Test that the error names the component that failed, and not the one that was starting at that moment.
+func TestComponentManager_StartErrNamesFailedComponent(t *testing.T) {
+	m := pkg.NewManager()
+
+	m.Register(&fakeComponentWithErrOnStart{
+		fakeComponent: fakeComponent{
+			name:          "health-check",
+			startDuration: 20 * time.Millisecond,
+			startTimeout:  time.Second,
+			startError:    assert.AnError,
+		},
+	})
+	m.Register(&fakeComponent{
+		name:          "grpc-server",
+		startDuration: 200 * time.Millisecond,
+		startTimeout:  time.Second,
+	})
+
+	err := <-startWithin(t, m, 2*time.Second)
+
+	require.ErrorIs(t, err, assert.AnError)
+	require.ErrorContains(t, err, "health-check")
+}
+
 // Test when a component returns an error after it has signaled that it has started.
 func TestComponentManager_StartErrAfterStarted(t *testing.T) {
 	// Create a new manager
@@ -360,4 +413,33 @@ func (c *fakeComponentWithErrOnStart) Start(initReady chan struct{}) error {
 	time.Sleep(c.startDuration)
 
 	return c.startError
+}
+
+// Define a fake component that returns without signaling that it is ready.
+type fakeComponentNeverReady struct {
+	fakeComponent
+}
+
+func (c *fakeComponentNeverReady) Start(_ chan struct{}) error {
+	return nil
+}
+
+// startWithin starts the manager and fails the test if it takes longer than the limit.
+func startWithin(t *testing.T, m *pkg.Manager, limit time.Duration) chan error {
+	t.Helper()
+
+	started := make(chan chan error, 1)
+
+	go func() {
+		started <- m.Start()
+	}()
+
+	select {
+	case errCh := <-started:
+		return errCh
+	case <-time.After(limit):
+		t.Fatal("manager start is blocked")
+
+		return nil
+	}
 }
